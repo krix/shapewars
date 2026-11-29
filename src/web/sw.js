@@ -1,5 +1,5 @@
 // Shapewars service worker: install the game once, then start offline.
-const CACHE = 'shapewars-v2';
+const CACHE = 'shapewars-v3';
 const CORE = [
     './',
     './index.html',

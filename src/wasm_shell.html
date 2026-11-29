@@ -160,6 +160,7 @@
         @media (orientation: portrait) and (pointer: coarse) {
             body.game-loaded #rotate-hint { display: flex; }
         }
+        body.controller-connected #rotate-hint { display: none !important; }
         @media (pointer: coarse) {
             #fs-btn { display: none !important; }
         }
@@ -200,10 +201,14 @@
         var IS_TOUCH = window.matchMedia('(pointer: coarse)').matches ||
             (navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 900);
         var touchMode = 0;
+        var controllerConnected = false;
+        var softFullscreen = false;
         var padStatus = document.getElementById('pad-status');
 
         if (IS_TOUCH) {
             hint.textContent = 'Two thumbs: move left, aim + fire right';
+        } else if (navigator.getGamepads) {
+            hint.textContent = 'Controller: press any button, or click PLAY';
         }
 
         function viewportWidth() {
@@ -213,8 +218,16 @@
             return (window.visualViewport && window.visualViewport.height) || window.innerHeight;
         }
 
+        function isFullscreen() {
+            return !!(document.fullscreenElement || document.webkitFullscreenElement ||
+                (window.matchMedia && window.matchMedia('(display-mode: fullscreen)').matches));
+        }
+
         function sizeCanvas() {
-            var isFS = document.fullscreenElement || document.webkitFullscreenElement;
+            // Soft fullscreen stretches the canvas to the viewport when the
+            // Fullscreen API is unavailable (installed PWA, kiosk mode, ...).
+            var isFS = isFullscreen() || softFullscreen ||
+                (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
             if (isFS || IS_TOUCH) {
                 title.style.display = 'none';
                 canvas.style.width = Math.floor(viewportWidth()) + 'px';
@@ -247,10 +260,12 @@
         }
 
         function updateTouchUi() {
-            var visible = IS_TOUCH && gameLoaded;
+            // A connected controller takes over; onscreen thumbs are noise.
+            var visible = IS_TOUCH && gameLoaded && !controllerConnected;
             touchControls.classList.toggle('visible', visible);
             touchControls.classList.toggle('menu-mode', touchMode !== 1);
             document.body.classList.toggle('game-loaded', gameLoaded);
+            document.body.classList.toggle('controller-connected', controllerConnected);
         }
 
         window.__shapewarsSetTouchMode = function(mode) {
@@ -259,8 +274,9 @@
         };
 
         function onFullscreenChange() {
+            if (isFullscreen()) softFullscreen = false;
             sizeCanvas();
-            if (document.fullscreenElement || document.webkitFullscreenElement) {
+            if (isFullscreen()) {
                 fsBtn.style.display = 'none';
                 if (gameLoaded) setCursorHidden(true);
             } else {
@@ -271,8 +287,13 @@
             }
         }
 
-        document.addEventListener('fullscreenchange', onFullscreenChange);
-        document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+        function fullscreenChanged() {
+            onFullscreenChange();
+            // Some browsers resize the viewport slightly after the event.
+            setTimeout(sizeCanvas, 120);
+        }
+        document.addEventListener('fullscreenchange', fullscreenChanged);
+        document.addEventListener('webkitfullscreenchange', fullscreenChanged);
         window.addEventListener('resize', sizeCanvas);
         window.addEventListener('orientationchange', function() { setTimeout(sizeCanvas, 60); });
         if (window.visualViewport) {
@@ -299,14 +320,25 @@
         };
         function enterFullscreen() {
             var root = document.documentElement;
+            function fallback() {
+                // Still fill the screen even if the browser refuses the
+                // Fullscreen API (installed PWA, embedded webview, iOS...).
+                softFullscreen = true;
+                sizeCanvas();
+            }
             try {
                 if (root.requestFullscreen) {
                     var req = root.requestFullscreen();
-                    if (req && req.catch) req.catch(function() {});
+                    if (req && req.then) req.then(function() { sizeCanvas(); }, fallback);
                 } else if (root.webkitRequestFullscreen) {
                     root.webkitRequestFullscreen();
+                    setTimeout(function() { if (!isFullscreen()) fallback(); }, 200);
+                } else {
+                    fallback();
                 }
-            } catch (e) {}
+            } catch (e) {
+                fallback();
+            }
         }
 
         document.getElementById('play').addEventListener('click', function() {
@@ -546,6 +578,7 @@
                 homeDown: false,
                 aimX: 1,
                 aimY: 0,
+                startRequested: false,
                 statusTimer: 0
             };
 
@@ -584,8 +617,6 @@
             }
 
             function poll() {
-                if (!gameLoaded) return;
-
                 var pads;
                 try {
                     pads = navigator.getGamepads();
@@ -601,6 +632,22 @@
                     }
                 }
 
+                // Let a controller player start the game too. A gamepad press
+                // is not a user gesture, so fullscreen falls back to the
+                // stretched canvas until a real click/key press arrives.
+                if (!gameLoaded) {
+                    if (gp && !pad.startRequested) {
+                        for (var b = 0; b < gp.buttons.length; b++) {
+                            if (buttonValue(gp, b) > 0.5) {
+                                pad.startRequested = true;
+                                document.getElementById('play').click();
+                                break;
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 if (!gp) {
                     if (pad.connected) {
                         pad.connected = false;
@@ -609,6 +656,8 @@
                         pad.pauseDown = false;
                         pad.homeDown = false;
                         callGame('_shapewars_touch_reset', 0, 0);
+                        controllerConnected = false;
+                        updateTouchUi();
                         showStatus('Controller disconnected', false);
                     }
                     return;
@@ -617,6 +666,8 @@
                 if (!pad.connected) {
                     pad.connected = true;
                     pad.index = gp.index;
+                    controllerConnected = true;
+                    updateTouchUi();
                     showStatus('Controller connected', false);
                 }
 
