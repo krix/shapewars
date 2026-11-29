@@ -41,6 +41,22 @@
         #hint { margin-top: 14px; color: #8b8fa3; font-size: 12px; line-height: 1.5; letter-spacing: 0.5px; }
         #fs-btn { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 10px); right: calc(env(safe-area-inset-right, 0px) + 14px); color: #ffc603; font-family: Monospace; font-size: 13px; cursor: pointer; z-index: 25; display: none; text-decoration: none; background: rgba(0,0,0,0.55); padding: 5px 12px; border-radius: 4px; border: 1px solid #ffc603; letter-spacing: 0.5px; }
         #fs-btn:hover { color: #000; background: #ffc603; }
+        #pad-status {
+            position: fixed;
+            top: calc(env(safe-area-inset-top, 0px) + 10px);
+            left: calc(env(safe-area-inset-left, 0px) + 14px);
+            z-index: 25;
+            color: #ffc603;
+            font-family: Monospace;
+            font-size: 12px;
+            letter-spacing: 0.5px;
+            background: rgba(0,0,0,0.55);
+            border: 1px solid rgba(255, 198, 3, 0.55);
+            border-radius: 4px;
+            padding: 5px 10px;
+            display: none;
+            pointer-events: none;
+        }
 
         /* Two-thumb touch controls */
         #touch-controls {
@@ -155,6 +171,7 @@
         <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex=-1></canvas>
     </div>
     <a id="fs-btn" href="#">[ fullscreen ]</a>
+    <div id="pad-status"></div>
     <div id="overlay">
         <button id="play">PLAY</button>
         <div id="status"></div>
@@ -183,6 +200,7 @@
         var IS_TOUCH = window.matchMedia('(pointer: coarse)').matches ||
             (navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 900);
         var touchMode = 0;
+        var padStatus = document.getElementById('pad-status');
 
         if (IS_TOUCH) {
             hint.textContent = 'Two thumbs: move left, aim + fire right';
@@ -279,21 +297,27 @@
                 statusEl.textContent = text;
             }
         };
+        function enterFullscreen() {
+            var root = document.documentElement;
+            try {
+                if (root.requestFullscreen) {
+                    var req = root.requestFullscreen();
+                    if (req && req.catch) req.catch(function() {});
+                } else if (root.webkitRequestFullscreen) {
+                    root.webkitRequestFullscreen();
+                }
+            } catch (e) {}
+        }
+
         document.getElementById('play').addEventListener('click', function() {
             sizeCanvas();
             this.style.display = 'none';
             hint.textContent = '';
-            if (IS_TOUCH) {
-                // These calls must happen inside the user gesture.
-                var root = document.documentElement;
-                if (root.requestFullscreen) {
-                    root.requestFullscreen().catch(function() {});
-                } else if (root.webkitRequestFullscreen) {
-                    root.webkitRequestFullscreen();
-                }
-                if (screen.orientation && screen.orientation.lock) {
-                    screen.orientation.lock('landscape').catch(function() {});
-                }
+            // Fullscreen requires a real user gesture. The PLAY click is that
+            // gesture for mouse, touch and controller players alike.
+            enterFullscreen();
+            if (IS_TOUCH && screen.orientation && screen.orientation.lock) {
+                screen.orientation.lock('landscape').catch(function() {});
             }
             var s = document.createElement('script');
             s.src = 'shapewars.js';
@@ -301,12 +325,7 @@
         });
         fsBtn.addEventListener('click', function(e) {
             e.preventDefault();
-            var el = document.documentElement;
-            if (el.requestFullscreen) {
-                el.requestFullscreen();
-            } else if (el.webkitRequestFullscreen) {
-                el.webkitRequestFullscreen();
-            }
+            enterFullscreen();
         });
 
         (function() {
@@ -510,6 +529,159 @@
                 if (document.hidden) resetAll();
             });
             window.__shapewarsResetTouch = resetAll;
+        })();
+
+        // DualSense / standard Gamepad API bridge.
+        // sokol_app has no gamepad backend on the web, but the WASM build
+        // already exports the touch input bridge, which feeds the exact same
+        // left-stick, right-stick and button actions the game uses natively.
+        (function() {
+            if (!navigator.getGamepads) return;
+
+            var pad = {
+                connected: false,
+                index: -1,
+                tapDown: false,
+                pauseDown: false,
+                homeDown: false,
+                aimX: 1,
+                aimY: 0,
+                statusTimer: 0
+            };
+
+            function callGame(name, a, b, c) {
+                if (window.Module && typeof window.Module[name] === 'function') {
+                    window.Module[name](a, b, c);
+                }
+            }
+
+            function showStatus(text, sticky) {
+                padStatus.textContent = text;
+                padStatus.style.display = text ? 'block' : 'none';
+                if (pad.statusTimer) clearTimeout(pad.statusTimer);
+                pad.statusTimer = 0;
+                if (text && !sticky) {
+                    pad.statusTimer = setTimeout(function() {
+                        padStatus.style.display = 'none';
+                    }, 2600);
+                }
+            }
+
+            function buttonValue(gp, index) {
+                var b = gp.buttons[index];
+                if (!b) return 0;
+                if (typeof b === 'number') return b;
+                if (typeof b.value === 'number') return b.value;
+                return b.pressed ? 1 : 0;
+            }
+            function pressed(gp, index) {
+                return buttonValue(gp, index) > 0.5;
+            }
+            function axis(value) {
+                value = Number(value) || 0;
+                var dead = 0.14;
+                return Math.abs(value) < dead ? 0 : value;
+            }
+
+            function poll() {
+                if (!gameLoaded) return;
+
+                var pads;
+                try {
+                    pads = navigator.getGamepads();
+                } catch (e) {
+                    return;
+                }
+
+                var gp = null;
+                for (var i = 0; i < pads.length; i++) {
+                    if (pads[i] && pads[i].connected) {
+                        gp = pads[i];
+                        break;
+                    }
+                }
+
+                if (!gp) {
+                    if (pad.connected) {
+                        pad.connected = false;
+                        pad.index = -1;
+                        pad.tapDown = false;
+                        pad.pauseDown = false;
+                        pad.homeDown = false;
+                        callGame('_shapewars_touch_reset', 0, 0);
+                        showStatus('Controller disconnected', false);
+                    }
+                    return;
+                }
+
+                if (!pad.connected) {
+                    pad.connected = true;
+                    pad.index = gp.index;
+                    showStatus('Controller connected', false);
+                }
+
+                var lx = axis(gp.axes[0]);
+                var ly = axis(gp.axes[1]);
+                var rx = axis(gp.axes[2]);
+                var ry = axis(gp.axes[3]);
+
+                // D-pad mirrors the left stick for movement and menus.
+                if (pressed(gp, 12)) ly = -1;
+                if (pressed(gp, 13)) ly = 1;
+                if (pressed(gp, 14)) lx = -1;
+                if (pressed(gp, 15)) lx = 1;
+                callGame('_shapewars_touch_move', lx, ly);
+
+                // Right stick aims and fires. Remember the last direction so
+                // R2/R1 can keep firing when the stick is centred.
+                var aimLen = Math.sqrt(rx * rx + ry * ry);
+                if (aimLen > 0.01) {
+                    pad.aimX = rx / aimLen;
+                    pad.aimY = ry / aimLen;
+                }
+                var fire = buttonValue(gp, 7) > 0.5 || pressed(gp, 5);
+                var ax = rx;
+                var ay = ry;
+                if (aimLen < 0.15 && fire) {
+                    ax = pad.aimX * 0.6;
+                    ay = pad.aimY * 0.6;
+                }
+                callGame('_shapewars_touch_aim', ax, ay);
+
+                // Cross / Circle / Square select, confirm and restart.
+                var tapNow = pressed(gp, 0) || pressed(gp, 1) || pressed(gp, 2);
+                if (tapNow !== pad.tapDown) {
+                    callGame('_shapewars_touch_tap', 0.01, 0.01, tapNow ? 1 : 0);
+                    pad.tapDown = tapNow;
+                }
+
+                // Options (or Share) pauses.
+                var pauseNow = pressed(gp, 9) || pressed(gp, 8);
+                if (pauseNow !== pad.pauseDown) {
+                    callGame('_shapewars_touch_pause', pauseNow ? 1 : 0);
+                    pad.pauseDown = pauseNow;
+                }
+
+                // PS button leaves fullscreen; entering it needs the PLAY
+                // click, which already happens above.
+                var homeNow = pressed(gp, 16);
+                if (homeNow && !pad.homeDown &&
+                    (document.fullscreenElement || document.webkitFullscreenElement)) {
+                    if (document.exitFullscreen) {
+                        document.exitFullscreen();
+                    } else if (document.webkitExitFullscreen) {
+                        document.webkitExitFullscreen();
+                    }
+                }
+                pad.homeDown = homeNow;
+            }
+
+            if (!IS_TOUCH) showStatus('Press a button on your controller', true);
+            function loop() {
+                poll();
+                requestAnimationFrame(loop);
+            }
+            requestAnimationFrame(loop);
         })();
 
         if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
